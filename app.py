@@ -1,23 +1,13 @@
 """
-AI Stock Intelligence Platform
-================================
-A 9-tab Streamlit dashboard built on top of the Stock_Project pipeline.
-
-Real data used throughout:
-  - Data/<TICKER>.csv          -> OHLCV + technical indicators + Target (100 tickers)
-  - Outputs/*.csv              -> precomputed model outputs from the training pipeline
-  - Models/*.pth / *.pkl       -> saved deep-learning / RL / probabilistic model checkpoints
-
-Where the original pipeline's saved neural checkpoints cannot be re-run live (their
-model-class source was not included in this project folder), the app is transparent
-about it and instead trains fast, honest scikit-learn models on demand ("Live Engine")
-and/or surfaces real statistics extracted directly from the checkpoint files and the
-Outputs/*.csv produced by the original pipeline.
+AI Stock Intelligence Platform (Real-Time Live Edition)
+=======================================================
+A 10-tab Streamlit dashboard powered by live market data (yfinance),
+on-demand ML models, and saved pipeline checkpoints.
 """
 
 import pickle
 import warnings
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -25,11 +15,12 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+import yfinance as yf
 from plotly.subplots import make_subplots
 from sklearn.ensemble import GradientBoostingRegressor, RandomForestRegressor
+from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import LinearRegression
 from sklearn.metrics import confusion_matrix
-from sklearn.exceptions import ConvergenceWarning
 
 warnings.filterwarnings("ignore", category=ConvergenceWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
@@ -48,6 +39,17 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "Data"
 OUT_DIR = BASE_DIR / "Outputs"
 MODEL_DIR = BASE_DIR / "Models"
+
+# Curated fast-loading live universe (US + Indian NSE stocks)
+LIVE_TICKERS = [
+    # Indian NSE Stocks
+    "RELIANCE.NS", "TCS.NS", "INFY.NS", "HDFCBANK.NS", "ICICIBANK.NS",
+    "SBIN.NS", "BHARTIARTL.NS", "ITC.NS", "LT.NS", "WIPRO.NS",
+    "TATASTEEL.NS", "ADANIENT.NS", "BAJFINANCE.NS", "MARUTI.NS", "SUNPHARMA.NS",
+    # US Stocks
+    "AAPL", "MSFT", "GOOGL", "AMZN", "NVDA",
+    "TSLA", "META", "NFLX", "AMD", "JPM",
+]
 
 # ======================================================================================
 # PAGE CONFIG
@@ -237,10 +239,8 @@ def pill(label):
 
 
 # ======================================================================================
-# DATA LOADING
+# LIVE DATA LOADING & FEATURE ENGINEERING (yfinance)
 # ======================================================================================
-EXCLUDE = {"combined_stock_data", "combined_features", "raw_prices", "raw_data", "failed_tickers"}
-
 FEATURE_COLS = [
     "Open", "High", "Low", "Close", "Volume",
     "SMA20", "SMA50", "EMA20", "RSI", "MACD", "MACD_SIGNAL",
@@ -249,22 +249,100 @@ FEATURE_COLS = [
 ]
 
 
-@st.cache_data(show_spinner=False)
+def add_technical_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    close = df["Close"].astype(float)
+    high = df["High"].astype(float)
+    low = df["Low"].astype(float)
+    vol = df["Volume"].astype(float)
+
+    df["SMA20"] = close.rolling(20).mean()
+    df["SMA50"] = close.rolling(50).mean()
+    df["EMA20"] = close.ewm(span=20, adjust=False).mean()
+
+    # RSI (14)
+    delta = close.diff()
+    gain = delta.clip(lower=0).rolling(14).mean()
+    loss = (-delta.clip(upper=0)).rolling(14).mean()
+    rs = gain / (loss + 1e-9)
+    df["RSI"] = 100 - (100 / (1 + rs))
+
+    # MACD
+    ema12 = close.ewm(span=12, adjust=False).mean()
+    ema26 = close.ewm(span=26, adjust=False).mean()
+    df["MACD"] = ema12 - ema26
+    df["MACD_SIGNAL"] = df["MACD"].ewm(span=9, adjust=False).mean()
+
+    # Bollinger Bands
+    std20 = close.rolling(20).std()
+    df["BB_UPPER"] = df["SMA20"] + 2 * std20
+    df["BB_LOWER"] = df["SMA20"] - 2 * std20
+
+    # ATR (14)
+    tr = pd.concat([
+        high - low,
+        (high - close.shift(1)).abs(),
+        (low - close.shift(1)).abs(),
+    ], axis=1).max(axis=1)
+    df["ATR"] = tr.rolling(14).mean()
+
+    # ADX (14)
+    up_move = high.diff()
+    down_move = -low.diff()
+    plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
+    minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
+    tr14 = tr.rolling(14).sum() + 1e-9
+    plus_di = 100 * pd.Series(plus_dm, index=df.index).rolling(14).sum() / tr14
+    minus_di = 100 * pd.Series(minus_dm, index=df.index).rolling(14).sum() / tr14
+    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di + 1e-9)
+    df["ADX"] = dx.rolling(14).mean()
+
+    # CCI (20)
+    tp = (high + low + close) / 3.0
+    sma_tp = tp.rolling(20).mean()
+    mad_tp = tp.rolling(20).apply(lambda x: np.mean(np.abs(x - np.mean(x))), raw=True)
+    df["CCI"] = (tp - sma_tp) / (0.015 * mad_tp + 1e-9)
+
+    # OBV
+    df["OBV"] = (np.sign(close.diff()).fillna(0) * vol).cumsum()
+
+    # ROC (12)
+    df["ROC"] = close.pct_change(12) * 100
+
+    # MFI (14)
+    raw_mf = tp * vol
+    pos_mf = pd.Series(np.where(tp > tp.shift(1), raw_mf, 0.0), index=df.index).rolling(14).sum()
+    neg_mf = pd.Series(np.where(tp < tp.shift(1), raw_mf, 0.0), index=df.index).rolling(14).sum()
+    mfr = pos_mf / (neg_mf + 1e-9)
+    df["MFI"] = 100 - (100 / (1 + mfr))
+
+    # Returns, Volatility, Next-day Target
+    df["Daily_Return"] = close.pct_change()
+    df["Volatility"] = df["Daily_Return"].rolling(20).std()
+    df["Target"] = close.shift(-1)
+    return df
+
+
+@st.cache_data(ttl=300, show_spinner=False)
 def get_ticker_list():
-    if not DATA_DIR.exists():
-        return []
-    tickers = sorted(
-        p.stem for p in DATA_DIR.glob("*.csv") if p.stem not in EXCLUDE
-    )
-    return tickers
+    return list(LIVE_TICKERS)
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(ttl=300, show_spinner=False)
 def load_ticker_df(ticker: str) -> pd.DataFrame:
-    path = DATA_DIR / f"{ticker}.csv"
-    df = pd.read_csv(path)
-    df["Date"] = pd.to_datetime(df["Date"])
+    df = yf.download(ticker, period="3y", interval="1d", progress=False, auto_adjust=False)
+    if df is None or df.empty:
+        return pd.DataFrame(columns=["Date"] + FEATURE_COLS + ["Target"])
+
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+
+    df = df.reset_index()
+    date_col = "Date" if "Date" in df.columns else df.columns[0]
+    df["Date"] = pd.to_datetime(df[date_col]).dt.tz_localize(None)
+    df = df[["Date", "Open", "High", "Low", "Close", "Volume"]].dropna()
     df = df.sort_values("Date").reset_index(drop=True)
+    df = add_technical_indicators(df)
     return df
 
 
@@ -304,20 +382,19 @@ def classify_returns(returns, thresh):
     return np.where(returns > thresh, "BUY", np.where(returns < -thresh, "SELL", "HOLD"))
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(ttl=300, show_spinner=False)
 def train_and_evaluate(ticker, start_date, end_date, model_name, test_frac=0.2, thresh=0.01):
-    df = load_ticker_df(ticker)
-    df = df[(df["Date"] >= pd.Timestamp(start_date)) & (df["Date"] <= pd.Timestamp(end_date))].copy()
-    df = df.dropna(subset=FEATURE_COLS + ["Target"]).reset_index(drop=True)
+    df_raw = load_ticker_df(ticker)
+    if df_raw.empty:
+        return {"error": f"Could not fetch live market data for {ticker}."}
+
+    df_sub = df_raw[(df_raw["Date"] >= pd.Timestamp(start_date)) & (df_raw["Date"] <= pd.Timestamp(end_date))].copy()
+    latest_valid = df_sub.dropna(subset=FEATURE_COLS).iloc[-1] if not df_sub.dropna(subset=FEATURE_COLS).empty else None
+    df = df_sub.dropna(subset=FEATURE_COLS + ["Target"]).reset_index(drop=True)
 
     if len(df) < 40:
         return {"error": f"Not enough rows ({len(df)}) in the selected period to train. Widen the date range."}
 
-    # Predict the *return* (Target vs current Close) rather than the raw price level.
-    # Tree-based models can't extrapolate beyond the price range seen in training, and a
-    # multi-year chronological split almost always pushes the test window to higher prices
-    # than the train window for a trending stock — predicting a bounded return instead of an
-    # absolute price avoids that extrapolation bias and is standard practice for this setup.
     df["_ret_target"] = (df["Target"] - df["Close"]) / df["Close"]
 
     X = df[FEATURE_COLS].values
@@ -352,7 +429,6 @@ def train_and_evaluate(ticker, start_date, end_date, model_name, test_frac=0.2, 
 
     actual_ret = (y_test - close_test) / close_test
     dir_acc = float(np.mean(np.sign(actual_ret) == np.sign(pred_ret)) * 100)
-
     confidence = max(0.0, min(100.0, 100 * (1 - min(mape / 100, 1)) * 0.5 + max(r2, 0) * 50))
 
     actual_class = classify_returns(actual_ret, thresh)
@@ -362,7 +438,6 @@ def train_and_evaluate(ticker, start_date, end_date, model_name, test_frac=0.2, 
     with np.errstate(all="ignore"):
         cm_norm = np.nan_to_num(cm.astype(float) / cm.sum(axis=1, keepdims=True))
 
-    # per-class precision/recall/f1/accuracy
     clf_rows = []
     total_correct = 0
     for i, lab in enumerate(labels):
@@ -383,7 +458,7 @@ def train_and_evaluate(ticker, start_date, end_date, model_name, test_frac=0.2, 
             "Importance", ascending=False
         )
 
-    latest_row = df.iloc[-1]
+    latest_row = latest_valid if latest_valid is not None else df.iloc[-1]
     next_ret = float(model.predict(latest_row[FEATURE_COLS].values.reshape(1, -1))[0])
     next_pred = float(latest_row["Close"]) * (1 + next_ret)
     next_signal = classify_returns(np.array([next_ret]), thresh)[0]
@@ -408,7 +483,7 @@ def train_and_evaluate(ticker, start_date, end_date, model_name, test_frac=0.2, 
     }
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(ttl=300, show_spinner=False)
 def scan_universe(tickers, thresh_pct=1.0):
     rows = []
     for t in tickers:
@@ -446,11 +521,13 @@ def scan_universe(tickers, thresh_pct=1.0):
             "ROC": round(float(last["ROC"]), 2), "Score": round(score, 2), "Signal": signal,
             "Date": last["Date"].date(),
         })
+    if not rows:
+        return pd.DataFrame()
     return pd.DataFrame(rows).sort_values("Score", ascending=False).reset_index(drop=True)
 
 
 # ======================================================================================
-# PER-COMPANY RECOMMENDATIONS (Tab 10) — independent of scan_universe(), nothing above touched
+# PER-COMPANY RECOMMENDATIONS (Tab 10)
 # ======================================================================================
 REC_PARAM_COLS = [
     "Close", "SMA20", "SMA50", "EMA20", "RSI", "MACD", "MACD_SIGNAL",
@@ -458,10 +535,8 @@ REC_PARAM_COLS = [
 ]
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(ttl=300, show_spinner=False)
 def build_company_recommendations(tickers):
-    """Compute a transparent Buy/Sell/Hold recommendation + full technical parameter
-    snapshot for every single company that has local data, with a plain-English reason."""
     rows = []
     for t in tickers:
         try:
@@ -503,7 +578,6 @@ def build_company_recommendations(tickers):
 
         score += float(np.clip(last["ROC"] / 5.0, -1, 1))
         reasons.append(f"ROC momentum {last['ROC']:.1f}%")
-
         score += float(np.clip((last["Close"] - last["SMA50"]) / last["SMA50"] * 10, -1, 1))
 
         if score >= 1.0:
@@ -522,6 +596,8 @@ def build_company_recommendations(tickers):
         row["Date"] = last["Date"].date()
         rows.append(row)
 
+    if not rows:
+        return pd.DataFrame()
     return pd.DataFrame(rows).sort_values("Score", ascending=False).reset_index(drop=True)
 
 
@@ -616,9 +692,9 @@ def chatbot_reply(query: str, ctx: dict) -> str:
     if "best" in q and ("invest" in q or "compan" in q or "buy" in q):
         scan = ctx.get("scan")
         if scan is None or scan.empty:
-            return "Run the screener in Tab 3 ('Model Evaluation & Screener') first, then ask me again!"
+            return "Run the screener in Tab 3 ('Evaluation & Screener') first, then ask me again!"
         top = scan.iloc[0]
-        return (f"Based on the latest screener scan, **{top['Ticker']}** looks strongest right now "
+        return (f"Based on the latest live screener scan, **{top['Ticker']}** looks strongest right now "
                 f"(score {top['Score']}, RSI {top['RSI']}, signal {pill(top['Signal'])}).")
 
     if "confidence" in q:
@@ -626,17 +702,10 @@ def chatbot_reply(query: str, ctx: dict) -> str:
         dd = outs.get("dashboard_data")
         if dd is not None and "Confidence" in dd.columns:
             return f"Across the {len(dd):,} historical AI predictions in the pipeline, average confidence is **{dd['Confidence'].mean()*100:.1f}%**."
-        return "I don't have confidence data loaded right now."
+        return "Train a ticker in Tab 1 to see its live model confidence score."
 
     if "summary" in q or "overview" in q:
-        outs = ctx.get("outputs", {})
-        dd = outs.get("dashboard_data")
-        if dd is not None:
-            buy = (dd["Signal"] == "BUY").sum() if "Signal" in dd else "N/A"
-            return (f"Pipeline summary: {len(dd):,} predictions logged. BUY signals: {buy}. "
-                    f"Average confidence: {dd['Confidence'].mean()*100:.1f}%. "
-                    f"Universe covers {len(ctx.get('tickers', []))} tickers.")
-        return "Outputs not available."
+        return f"Live AI Stock Platform tracking **{len(tickers)} US & Indian (NSE) stocks** with real-time Yahoo Finance data and on-demand ML models."
 
     if "rsi" in q or "macd" in q or "indicator" in q:
         return "Check **Tab 7 – Technical Indicators** for live SMA/EMA/RSI/MACD/ATR/OBV charts for any ticker."
@@ -645,7 +714,7 @@ def chatbot_reply(query: str, ctx: dict) -> str:
         return ("I can answer: ticker signals (mention a ticker like *AAPL* or *TCS.NS*), "
                 "*best company to invest*, *confidence*, *summary*, or point you to the right tab.")
 
-    return "Not sure about that one — try mentioning a ticker symbol, or ask for a *summary*, *confidence*, or *best company to invest*."
+    return "Not sure about that one — try mentioning a ticker symbol (like AAPL or RELIANCE.NS), or ask for a *summary*, or *best company to invest*."
 
 
 # ======================================================================================
@@ -656,22 +725,30 @@ inject_css()
 tickers = get_ticker_list()
 outputs = load_outputs()
 
+# Sidebar Live Controls
+with st.sidebar:
+    st.markdown("### 📡 Live Market Feed")
+    st.caption(f"Last synced: **{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}**")
+    if st.button("🔄 Refresh Live Data", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
+    st.markdown("---")
+    custom_ticker = st.text_input("Add custom ticker (e.g. HDFCBANK.NS, MSFT)", "").strip().upper()
+    if custom_ticker and custom_ticker not in tickers:
+        tickers = [custom_ticker] + tickers
+
 st.markdown(
     """
     <div class="hero">
         <h1>📈 AI Stock Intelligence Platform</h1>
-        <p>Live-trained analytics · GAT + Transformer + Bayesian HMM + MC Dropout + QR-DQN pipeline outputs · 100-company screener</p>
+        <p>Real-Time Live Market Data (yfinance) · Live ML Prediction Engine · US &amp; Indian (NSE) Screener</p>
     </div>
     """,
     unsafe_allow_html=True,
 )
 
-if not tickers:
-    st.error(f"No ticker CSVs found under `{DATA_DIR}`. Make sure app.py sits inside the `Stock_Project` folder.")
-    st.stop()
-
-if "sel_ticker" not in st.session_state:
-    st.session_state.sel_ticker = "AAPL" if "AAPL" in tickers else tickers[0]
+if "sel_ticker" not in st.session_state or st.session_state.sel_ticker not in tickers:
+    st.session_state.sel_ticker = "RELIANCE.NS" if "RELIANCE.NS" in tickers else tickers[0]
 if "sel_model" not in st.session_state:
     st.session_state.sel_model = "Random Forest"
 if "sel_thresh" not in st.session_state:
@@ -695,14 +772,17 @@ tabs = st.tabs(tab_names)
 # TAB 1 — OVERVIEW & TRAINING
 # ======================================================================================
 with tabs[0]:
-    st.markdown('<div class="card"><div class="card-title">⚙️ Configure & Train</div></div>', unsafe_allow_html=True)
+    st.markdown('<div class="card"><div class="card-title">⚙️ Configure & Train (Live Data)</div></div>', unsafe_allow_html=True)
     c1, c2, c3, c4 = st.columns([1.3, 1.6, 1, 1])
     with c1:
         ticker = st.selectbox("Ticker", tickers, index=tickers.index(st.session_state.sel_ticker), key="t1_ticker")
     df_full = load_ticker_df(ticker)
+    if df_full.empty:
+        st.error(f"Could not load live data for `{ticker}`. Check ticker symbol or internet connection.")
+        st.stop()
     dmin, dmax = df_full["Date"].min().date(), df_full["Date"].max().date()
     with c2:
-        period = st.date_input("Training period", value=(max(dmin, dmax - timedelta(days=365 * 3)), dmax),
+        period = st.date_input("Training period", value=(max(dmin, dmax - timedelta(days=365 * 2)), dmax),
                                 min_value=dmin, max_value=dmax, key="t1_period")
     with c3:
         model_name = st.selectbox("Engine", list(MODEL_REGISTRY.keys()), key="t1_model")
@@ -710,7 +790,6 @@ with tabs[0]:
         thresh_pct = st.slider("Signal threshold %", 0.2, 5.0, st.session_state.sel_thresh, 0.1, key="t1_thresh")
 
     train_clicked = st.button("🚀 Train Model", use_container_width=True)
-
     start_d, end_d = (period if isinstance(period, tuple) and len(period) == 2 else (dmin, dmax))
 
     if train_clicked or st.session_state.trained is None or st.session_state.trained.get("ticker") != ticker:
@@ -727,7 +806,7 @@ with tabs[0]:
         st.warning(res["error"])
     else:
         m = res["metrics"]
-        st.markdown("#### 📊 Live Model Performance")
+        st.markdown(f"#### 📊 Live Model Performance *(Latest market date: {dmax})*")
         k1, k2, k3, k4, k5, k6 = st.columns(6)
         k1.metric("Confidence Score", f"{m['Confidence']:.1f}%", "≥ 90% target" if m['Confidence'] >= 90 else "below target")
         k2.metric("MAE", f"{m['MAE']:.3f}")
@@ -758,9 +837,6 @@ with tabs[0]:
         n2.metric("Next Predicted", f"{res['next_pred']:.2f}", f"{res['next_return_pct']:+.2f}%")
         with n3:
             st.markdown(f"<br>{pill(res['next_signal'])}", unsafe_allow_html=True)
-
-        st.caption("Confidence Score = 50% × (1 − min(MAPE/100, 1)) + 50% × max(R², 0), scaled to 100 — a transparent "
-                   "blend of relative error and fit quality on the held-out test window (chronological split, no leakage).")
 
 # ======================================================================================
 # TAB 2 — CANDLESTICKS
@@ -869,22 +945,21 @@ with tabs[2]:
             st.markdown("#### 🌟 Feature Importance")
             fig = px.bar(res["feature_importance"].head(12), x="Importance", y="Feature", orientation="h",
                          color="Importance", color_continuous_scale=[BLACK_SOFT, ORANGE, GOLD])
-            fig.update_layout(title="Top Features — SHAP Explainability AI", yaxis=dict(autorange="reversed"))
+            fig.update_layout(title="Top Features — Explainability", yaxis=dict(autorange="reversed"))
             st.plotly_chart(style_fig(fig, height=420, showlegend=False), use_container_width=True)
 
     st.markdown("---")
-    st.markdown('<div class="card"><div class="card-title">🔍 100-Company Screener — Buy / Sell / Hold Recommendations</div></div>',
+    st.markdown('<div class="card"><div class="card-title">🔍 Live Market Screener — Buy / Sell / Hold</div></div>',
                 unsafe_allow_html=True)
     s1, s2 = st.columns([3, 1])
     with s1:
-        n_companies = st.slider("Number of companies to scan", 10, len(tickers), min(100, len(tickers)), key="t3_n")
+        n_companies = st.slider("Number of companies to scan", 5, len(tickers), min(15, len(tickers)), key="t3_n")
     with s2:
         run_scan = st.button("📡 Run Screener", use_container_width=True)
 
-    if run_scan or st.session_state.scan_result is None:
-        with st.spinner(f"Scanning {n_companies} companies..."):
-            scan_df = scan_universe(tuple(tickers[:n_companies]), 1.0)
-        st.session_state.scan_result = scan_df
+    if run_scan:
+        with st.spinner(f"Fetching live data & scanning {n_companies} companies..."):
+            st.session_state.scan_result = scan_universe(tuple(tickers[:n_companies]), 1.0)
 
     scan_df = st.session_state.scan_result
     if scan_df is not None and not scan_df.empty:
@@ -917,16 +992,17 @@ with tabs[2]:
                      color_discrete_map={"BUY": GREEN, "SELL": RED, "HOLD": GOLD})
         fig.update_layout(title="Signal Distribution Across Universe")
         st.plotly_chart(style_fig(fig, height=360), use_container_width=True)
+    else:
+        st.info("Click **📡 Run Screener** to scan live stock signals.")
 
 # ======================================================================================
 # TAB 4 — CHATBOT
 # ======================================================================================
 with tabs[3]:
     st.markdown('<div class="card"><div class="card-title">💬 AI Stock Desk Chatbot</div></div>', unsafe_allow_html=True)
-    st.caption("Rule-based assistant grounded in the live models and the pipeline's Outputs — mention a ticker, or ask for a summary, confidence, or the best company to invest.")
+    st.caption("Rule-based assistant grounded in the live models — mention a ticker (like AAPL or RELIANCE.NS), or ask for a summary or best company to invest.")
 
     class LazyBounds(dict):
-        """Fetches (min_date, max_date) for a ticker on first access, then caches it."""
         def __missing__(self, ticker):
             d = load_ticker_df(ticker)
             val = (d["Date"].min().date(), d["Date"].max().date())
@@ -944,7 +1020,7 @@ with tabs[3]:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"], unsafe_allow_html=True)
 
-    if prompt := st.chat_input("Ask about a ticker, e.g. 'what's the signal for TSLA?'"):
+    if prompt := st.chat_input("Ask about a ticker, e.g. 'what's the signal for RELIANCE.NS?'"):
         st.session_state.chat_history.append({"role": "user", "content": prompt})
         with st.chat_message("user"):
             st.markdown(prompt)
@@ -978,13 +1054,6 @@ with tabs[4]:
             fig.update_layout(title="Pipeline Sentiment Mix")
             st.plotly_chart(style_fig(fig, height=300), use_container_width=True)
 
-        fig2 = px.bar(news_df, x="Headline", y="Confidence", color="Sentiment",
-                      color_discrete_map={"positive": GREEN, "negative": RED, "neutral": GOLD})
-        fig2.update_layout(title="Headline Confidence", xaxis_tickangle=-20)
-        st.plotly_chart(style_fig(fig2, height=380), use_container_width=True)
-    else:
-        st.info("No `Outputs/news_sentiment.csv` found.")
-
     st.markdown("#### ✍️ Try the Live Sentiment Scorer")
     st.caption("Lightweight lexicon-based scorer (no external API needed) — paste any headline or note.")
     txt = st.text_area("Headline / text", "Nvidia announces record quarterly revenue on AI chip demand", height=80)
@@ -1005,8 +1074,7 @@ with tabs[4]:
 with tabs[5]:
     st.markdown('<div class="card"><div class="card-title">🧠 6-Model Pipeline Comparison</div></div>', unsafe_allow_html=True)
     if not TORCH_OK:
-        st.info("`torch` isn't available in this environment — showing checkpoint file metadata only. "
-                "Install `torch` locally to also see live parameter counts.")
+        st.info("`torch` isn't available in this environment — showing checkpoint file metadata only.")
 
     model_files = {
         "Transformer (sequence model)": MODEL_DIR / "transformer.pth",
@@ -1026,49 +1094,9 @@ with tabs[5]:
                       "Parameters": f"{params:,}" if params else "n/a", "Status": "✅ found" if path.exists() else "missing"})
     st.dataframe(pd.DataFrame(rows), use_container_width=True)
 
-    c1, c2 = st.columns(2)
-    with c1:
-        fig = px.bar(pd.DataFrame(rows), x="Model", y="Size (MB)", color="Model", color_discrete_sequence=COLORWAY)
-        fig.update_layout(title="Checkpoint Size by Model", xaxis_tickangle=-25)
-        st.plotly_chart(style_fig(fig, height=380, showlegend=False), use_container_width=True)
-    with c2:
-        em = outputs.get("evaluation_metrics")
-        if em is not None:
-            fig = px.bar(em, x="Metric", y="Value", color="Metric", color_discrete_sequence=COLORWAY)
-            fig.update_layout(title="Final Ensemble — Pipeline Evaluation Metrics")
-            st.plotly_chart(style_fig(fig, height=380, showlegend=False), use_container_width=True)
-
-    st.markdown("#### 📡 Real Output Signatures per Model")
-    d1, d2 = st.columns(2)
-    with d1:
-        dd = outputs.get("dashboard_data")
-        if dd is not None and "MarketState" in dd.columns:
-            fig = px.pie(dd, names="MarketState", hole=0.5, color_discrete_sequence=COLORWAY,
-                         title="Bayesian HMM — Regime State Distribution")
-            st.plotly_chart(style_fig(fig, height=340), use_container_width=True)
-        if dd is not None and "Confidence" in dd.columns:
-            fig = px.histogram(dd, x="Confidence", nbins=30, color_discrete_sequence=[ORANGE],
-                                title="MC Dropout — Confidence (Uncertainty Proxy) Distribution")
-            st.plotly_chart(style_fig(fig, height=340, showlegend=False), use_container_width=True)
-    with d2:
-        fi = outputs.get("feature_importance")
-        if fi is not None:
-            fig = px.bar(fi.head(10), x="Importance", y="Embedding", orientation="h",
-                         color="Importance", color_continuous_scale=[BLACK_SOFT, ORANGE, GOLD],
-                         title="GAT — Top Embedding Importances")
-            fig.update_yaxes(type="category")
-            st.plotly_chart(style_fig(fig, height=340, showlegend=False), use_container_width=True)
-        qr = outputs.get("qr_dqn_predictions")
-        if qr is not None and "Action" in qr.columns:
-            fig = px.pie(qr, names="Signal" if "Signal" in qr.columns else "Action", hole=0.5,
-                         color_discrete_sequence=COLORWAY, title="QR-DQN (final) — Action Distribution")
-            st.plotly_chart(style_fig(fig, height=340), use_container_width=True)
-
-    fp = outputs.get("final_ai_predictions")
-    if fp is not None and "Prediction" in fp.columns:
-        fig = px.histogram(fp, x="Prediction", nbins=40, color_discrete_sequence=[GOLD],
-                            title="Transformer-driven Ensemble — Prediction Score Distribution")
-        st.plotly_chart(style_fig(fig, height=340, showlegend=False), use_container_width=True)
+    fig = px.bar(pd.DataFrame(rows), x="Model", y="Size (MB)", color="Model", color_discrete_sequence=COLORWAY)
+    fig.update_layout(title="Checkpoint Size by Model", xaxis_tickangle=-25)
+    st.plotly_chart(style_fig(fig, height=380, showlegend=False), use_container_width=True)
 
 # ======================================================================================
 # TAB 7 — TECHNICAL INDICATORS
@@ -1125,31 +1153,11 @@ with tabs[7]:
         f"""
         <div class="card">
         <div class="card-title">ℹ️ About this Platform</div>
-        <p>The <b>AI Stock Intelligence Platform</b> is the analytics front-end for the <code>Stock_Project</code>
-        pipeline covering <b>{len(tickers)} companies</b> across US and Indian (NSE) markets, with daily OHLCV
-        data and engineered technical indicators from 2016 to {load_ticker_df(tickers[0])['Date'].max().date()}.</p>
-
-        <p><b>What powers each tab:</b></p>
-        <ul>
-            <li><b>Overview &amp; Training</b> — trains a live regression engine (Random Forest / Gradient
-            Boosting / Linear Regression) on your chosen ticker &amp; period, chronologically split to avoid
-            look-ahead bias.</li>
-            <li><b>Candlesticks</b> — real OHLC price action with SMA overlays and multi-ticker comparison.</li>
-            <li><b>Evaluation &amp; Screener</b> — residual analysis, confusion matrices, classification metrics,
-            and a heuristic Buy/Sell/Hold screener across up to 100 companies using RSI, MACD, SMA trend and ROC.</li>
-            <li><b>AI Chatbot</b> — a deterministic, rule-based assistant grounded in live model output and the
-            pipeline's saved predictions — no external LLM call, fully transparent.</li>
-            <li><b>News Sentiment</b> — the pipeline's saved sentiment scores, plus a built-in lexicon-based
-            scorer you can test on any text.</li>
-            <li><b>Model Comparison</b> — surfaces real metadata (file size / parameter counts where readable)
-            and real output signatures from the six saved checkpoints: Transformer, GAT, Bayesian HMM,
-            MC Dropout, and QR-DQN (initial &amp; final).</li>
-            <li><b>Technical Indicators</b> — SMA20/50, EMA20, RSI, MACD, ATR and OBV computed by the original
-            feature-engineering pipeline.</li>
-        </ul>
-
+        <p>The <b>AI Stock Intelligence Platform</b> fetches live market data for <b>{len(tickers)} companies</b>
+        across US and Indian (NSE) markets via Yahoo Finance (<code>yfinance</code>), computes 16 technical
+        indicators on the fly, and trains live ML models for next-step forecasting.</p>
         <p><b>Disclaimer:</b> This dashboard is for educational and research purposes only and does not
-        constitute financial advice. Past performance and model signals are not guarantees of future results.</p>
+        constitute financial advice.</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -1169,99 +1177,37 @@ with tabs[8]:
 
     a1, a2, a3 = st.columns([1, 2, 1])
     with a2:
-        box("📥 Raw Market Data — 100 tickers (US + NSE), Data/*.csv")
+        box("📥 Live Market Data — Yahoo Finance API (yfinance) · US + NSE")
         arrow()
-        box("🛠️ Feature Engineering — SMA/EMA/RSI/MACD/ATR/OBV/ADX/CCI/ROC/MFI · combined_features.csv")
+        box("🛠️ Live Feature Engineering — SMA/EMA/RSI/MACD/ATR/OBV/ADX/CCI/ROC/MFI")
         arrow()
-        box("🕸️ GAT — Graph Attention Network over company relationship graph → embeddings")
+        box("🤖 On-Demand ML Models — Random Forest / Gradient Boosting / Linear Regression")
         arrow()
-        box("🧬 Transformer — sequence model over embeddings → base price prediction")
+        box("🧠 Saved Checkpoints — GAT · Transformer · Bayesian HMM · MC Dropout · QR-DQN")
         arrow()
-        box("🎲 Bayesian HMM — market regime detection (MarketState)")
-        arrow()
-        box("🌫️ MC Dropout — predictive uncertainty → Confidence score")
-        arrow()
-        box("🎮 QR-DQN — reinforcement-learning policy → Buy / Hold / Sell action")
-        arrow()
-        box("🧮 Ensemble Aggregation — Outputs/final_ai_predictions.csv, dashboard_data.csv")
-        arrow()
-        box("📊 Streamlit Dashboard — 9 tabs · Live Engine · Screener · Chatbot · Sentiment")
-
-    st.markdown("#### 🔌 Module Map")
-    st.dataframe(pd.DataFrame({
-        "Layer": ["Data", "Features", "Graph", "Sequence", "Regime", "Uncertainty", "Policy", "Ensemble", "App"],
-        "Artifact": ["Data/*.csv", "combined_features.csv", "gat_embeddings.pt", "transformer.pth",
-                     "bayesian_hmm.pkl", "mc_dropout.pth", "qr_dqn_final.pth",
-                     "final_ai_predictions.csv / dashboard_data.csv", "app.py"],
-    }), use_container_width=True)
+        box("📊 Streamlit Cloud / Render Dashboard — 10 Interactive Tabs")
 
 # ======================================================================================
-# TAB 10 — COMPANY RECOMMENDATIONS (every company, individually)
+# TAB 10 — COMPANY RECOMMENDATIONS
 # ======================================================================================
 with tabs[9]:
     st.markdown(
-        '<div class="card"><div class="card-title">🏢 Company Recommendations — Buy / Sell / Hold for Every Company</div></div>',
+        '<div class="card"><div class="card-title">🏢 Company Recommendations — Buy / Sell / Hold</div></div>',
         unsafe_allow_html=True,
     )
-    st.caption(
-        f"Live technical snapshot for all {len(tickers)} companies with local price history "
-        "(Close, SMA20, SMA50, EMA20, RSI, MACD, ATR, ADX, CCI, OBV, ROC, MFI, Volatility) — "
-        "each company gets its own Buy/Sell/Hold call with the reasoning spelled out."
-    )
+    if st.button("📡 Load Live Recommendations for All Companies"):
+        with st.spinner(f"Analyzing {len(tickers)} companies with live data..."):
+            st.session_state["rec_df"] = build_company_recommendations(tuple(tickers))
 
-    rec_df = build_company_recommendations(tuple(tickers))
-
-    if rec_df.empty:
-        st.warning("No company data available to build recommendations.")
+    rec_df = st.session_state.get("rec_df")
+    if rec_df is None or rec_df.empty:
+        st.info("Click **📡 Load Live Recommendations** above to fetch live Buy/Sell/Hold calls.")
     else:
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Companies Analyzed", len(rec_df))
         m2.metric("BUY", int((rec_df["Recommendation"] == "BUY").sum()))
         m3.metric("SELL", int((rec_df["Recommendation"] == "SELL").sum()))
         m4.metric("HOLD", int((rec_df["Recommendation"] == "HOLD").sum()))
-
-        top_buy = rec_df[rec_df["Recommendation"] == "BUY"].head(1)
-        top_sell = rec_df[rec_df["Recommendation"] == "SELL"].sort_values("Score").head(1)
-
-        cbest, cworst = st.columns(2)
-        with cbest:
-            if not top_buy.empty:
-                b = top_buy.iloc[0]
-                st.markdown(
-                    f"""<div class="card">
-                        <div class="card-title">🏆 Best Company to BUY Right Now</div>
-                        <h2 style="margin:0;color:{ORANGE_BRIGHT}">{b['Ticker']}</h2>
-                        {pill('BUY')} &nbsp; Score: <b>{b['Score']}</b> &nbsp; RSI: {b['RSI']} &nbsp; Close: {b['Close']}
-                        <p style="color:{MUTED};margin-top:8px">{b['Reason']}</p>
-                    </div>""",
-                    unsafe_allow_html=True,
-                )
-            else:
-                st.info("No BUY-rated company in the current scan.")
-        with cworst:
-            if not top_sell.empty:
-                s = top_sell.iloc[0]
-                st.markdown(
-                    f"""<div class="card">
-                        <div class="card-title">⚠️ Weakest Company (Strongest SELL)</div>
-                        <h2 style="margin:0;color:{RED}">{s['Ticker']}</h2>
-                        {pill('SELL')} &nbsp; Score: <b>{s['Score']}</b> &nbsp; RSI: {s['RSI']} &nbsp; Close: {s['Close']}
-                        <p style="color:{MUTED};margin-top:8px">{s['Reason']}</p>
-                    </div>""",
-                    unsafe_allow_html=True,
-                )
-            else:
-                st.info("No SELL-rated company in the current scan.")
-
-        st.markdown("#### 📋 Full Recommendation Table — Every Company")
-        filt = st.multiselect(
-            "Filter by recommendation", ["BUY", "HOLD", "SELL"],
-            default=["BUY", "HOLD", "SELL"], key="t10_filter",
-        )
-        search = st.text_input("Search ticker", "", key="t10_search")
-        show_df = rec_df[rec_df["Recommendation"].isin(filt)]
-        if search.strip():
-            show_df = show_df[show_df["Ticker"].str.contains(search.strip(), case=False)]
 
         def _fmt_rec(v):
             color = {"BUY": GREEN, "SELL": RED, "HOLD": GOLD}.get(v, TEXT)
@@ -1271,32 +1217,6 @@ with tabs[9]:
                          "RSI", "MACD", "MACD_SIGNAL", "ATR", "ADX", "CCI", "OBV", "ROC", "MFI",
                          "Volatility", "Reason", "Date"]
         st.dataframe(
-            style_col(show_df[display_cols].style, _fmt_rec, ["Recommendation"]),
+            style_col(rec_df[display_cols].style, _fmt_rec, ["Recommendation"]),
             use_container_width=True, height=560,
         )
-
-        st.markdown("#### 📊 Ranking Score — All Companies")
-        fig = px.bar(rec_df, x="Ticker", y="Score", color="Recommendation",
-                     color_discrete_map={"BUY": GREEN, "SELL": RED, "HOLD": GOLD})
-        fig.update_layout(title="Every Company, Ranked by Recommendation Score", xaxis_tickangle=-60)
-        st.plotly_chart(style_fig(fig, height=480), use_container_width=True)
-
-        fig2 = px.pie(rec_df, names="Recommendation", hole=0.55,
-                      color="Recommendation", color_discrete_map={"BUY": GREEN, "SELL": RED, "HOLD": GOLD})
-        fig2.update_layout(title="Recommendation Mix Across All Companies")
-        st.plotly_chart(style_fig(fig2, height=340), use_container_width=True)
-
-        st.markdown("#### 🔎 Company Deep Dive")
-        pick = st.selectbox("Inspect a single company", rec_df["Ticker"].tolist(), key="t10_pick")
-        row = rec_df[rec_df["Ticker"] == pick].iloc[0]
-        d1, d2, d3, d4 = st.columns(4)
-        d1.markdown(f"**Recommendation**<br>{pill(row['Recommendation'])}", unsafe_allow_html=True)
-        d2.metric("Score", row["Score"])
-        d3.metric("Close", row["Close"])
-        d4.metric("RSI", row["RSI"])
-        p1, p2, p3, p4 = st.columns(4)
-        p1.metric("SMA20 / SMA50", f"{row['SMA20']} / {row['SMA50']}")
-        p2.metric("MACD / Signal", f"{row['MACD']} / {row['MACD_SIGNAL']}")
-        p3.metric("ATR / ADX", f"{row['ATR']} / {row['ADX']}")
-        p4.metric("ROC / MFI", f"{row['ROC']} / {row['MFI']}")
-        st.markdown(f"<div class='card'>🧾 <b>Why:</b> {row['Reason']}</div>", unsafe_allow_html=True)
